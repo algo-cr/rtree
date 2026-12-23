@@ -1,0 +1,14 @@
+name: rtree
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Zero-dependency pure-Crystal generic 2D R*-Tree spatial index with
+  cache-local contiguous bounding-box storage, Sort-Tile-Recursive (STR)
+  bulk loading, CondenseTree deletion, branch-and-bound k-NN search,
+  and lock-free concurrent read queries.
+
+crystal: '>= 1.22.0'
+license: MIT
