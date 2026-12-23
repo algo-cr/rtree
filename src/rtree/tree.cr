@@ -9,36 +9,112 @@ require "./bbox"
 # `size`, `empty?`) perform no mutations on the tree and are safe to invoke
 # concurrently from multiple fibers/threads under `-Dexecution_context`.
 class RTree(T)
+  # Internal tree node storing contiguous BBox entries directly via raw pointers
+  # (eliminating Array wrapper objects and unused child/value buffers).
   private class Node(T)
     property bbox : BBox
     getter? leaf : Bool
-    getter bboxes : Array(BBox)
-    getter values : Array(T)
-    getter children : Array(Node(T))
+    property count : Int32
+    getter cap : Int32
+    getter bboxes : Pointer(BBox)
+    getter values : Pointer(T)
+    getter children : Pointer(Node(T))
 
     def initialize(@leaf : Bool, capacity : Int32 = 4)
       @bbox = BBox.new(0.0, 0.0, 0.0, 0.0)
-      @bboxes = Array(BBox).new(capacity)
+      @count = 0
+      @cap = capacity
+      @bboxes = Pointer(BBox).malloc(capacity)
       if @leaf
-        @values = Array(T).new(capacity)
-        @children = [] of Node(T)
+        @values = Pointer(T).malloc(capacity)
+        @children = Pointer(Node(T)).null
       else
-        @values = [] of T
-        @children = Array(Node(T)).new(capacity)
+        @values = Pointer(T).null
+        @children = Pointer(Node(T)).malloc(capacity)
       end
     end
 
+    def initialize(
+      @leaf : Bool,
+      @cap : Int32,
+      @bboxes : Pointer(BBox),
+      @values : Pointer(T),
+      @children : Pointer(Node(T)),
+    )
+      @bbox = BBox.new(0.0, 0.0, 0.0, 0.0)
+      @count = 0
+    end
+
+    @[AlwaysInline]
+    def empty? : Bool
+      @count == 0
+    end
+
+    @[AlwaysInline]
+    def push_leaf(bb : BBox, value : T) : Nil
+      i = @count
+      @bboxes[i] = bb
+      @values[i] = value
+      @count = i + 1
+    end
+
+    @[AlwaysInline]
+    def push_child(bb : BBox, child : Node(T)) : Nil
+      i = @count
+      @bboxes[i] = bb
+      @children[i] = child
+      @count = i + 1
+    end
+
+    @[AlwaysInline]
+    def delete_leaf_at(i : Int32) : Nil
+      last = @count - 1
+      if i != last
+        @bboxes[i] = @bboxes[last]
+        @values[i] = @values[last]
+      end
+      (@values + last).clear(1)
+      @count = last
+    end
+
+    @[AlwaysInline]
+    def delete_child_at(i : Int32) : Nil
+      last = @count - 1
+      if i != last
+        @bboxes[i] = @bboxes[last]
+        @children[i] = @children[last]
+      end
+      (@children + last).clear(1)
+      @count = last
+    end
+
     def recompute_bbox : Nil
-      n = @bboxes.size
+      n = @count
       return if n == 0
-      ptr = @bboxes.to_unsafe
+      ptr = @bboxes
       bb = ptr[0]
+      b_min_x = bb.min_x
+      b_min_y = bb.min_y
+      b_max_x = bb.max_x
+      b_max_y = bb.max_y
       i = 1
       while i < n
-        bb = bb.expand(ptr[i])
+        cur = ptr[i]
+        b_min_x = cur.min_x if cur.min_x < b_min_x
+        b_min_y = cur.min_y if cur.min_y < b_min_y
+        b_max_x = cur.max_x if cur.max_x > b_max_x
+        b_max_y = cur.max_y if cur.max_y > b_max_y
         i += 1
       end
-      @bbox = bb
+      @bbox = BBox.new(b_min_x, b_min_y, b_max_x, b_max_y)
+    end
+  end
+
+  private struct SortItem
+    property key : Float64
+    property idx : Int32
+
+    def initialize(@key : Float64, @idx : Int32)
     end
   end
 
@@ -175,11 +251,17 @@ class RTree(T)
   getter min_entries : Int32
 
   @root : Node(T)
+  @bulk_bbox_slab : Pointer(BBox)
+  @bulk_val_slab : Pointer(T)
+  @bulk_child_slab : Pointer(Node(T))
 
   def initialize(@max_entries : Int32 = 16)
     raise ArgumentError.new("RTree max_entries must be >= 4, got #{@max_entries}") if @max_entries < 4
     @min_entries = Math.max(2, (@max_entries * 2) // 5)
     @size = 0
+    @bulk_bbox_slab = Pointer(BBox).null
+    @bulk_val_slab = Pointer(T).null
+    @bulk_child_slab = Pointer(Node(T)).null
     @root = Node(T).new(leaf: true, capacity: @max_entries + 1)
   end
 
@@ -193,6 +275,9 @@ class RTree(T)
 
   def clear : Nil
     @size = 0
+    @bulk_bbox_slab = Pointer(BBox).null
+    @bulk_val_slab = Pointer(T).null
+    @bulk_child_slab = Pointer(Node(T)).null
     @root = Node(T).new(leaf: true, capacity: @max_entries + 1)
   end
 
@@ -202,12 +287,22 @@ class RTree(T)
   end
 
   private def each_node(node : Node(T), &block : BBox, T ->) : Nil
+    n = node.count
     if node.leaf?
-      node.bboxes.size.times do |i|
-        yield node.bboxes[i], node.values[i]
+      bptr = node.bboxes
+      vptr = node.values
+      i = 0
+      while i < n
+        yield bptr[i], vptr[i]
+        i += 1
       end
     else
-      node.children.each { |child| each_node(child, &block) }
+      cptr = node.children
+      i = 0
+      while i < n
+        each_node(cptr[i], &block)
+        i += 1
+      end
     end
   end
 
@@ -218,97 +313,253 @@ class RTree(T)
     end
   end
 
+  # Partitions `ptr[left..right]` so that every multiple of `step` in
+  # `(left..right]` cleanly separates smaller keys on the left from larger keys
+  # on the right in O(N log(N / step)) time using Floyd-Rivest selection.
+  private def self.multi_select(ptr : Pointer(SortItem), left : Int32, right : Int32, step : Int32) : Nil
+    return if right - left < step
+    buckets = (right - left) // step + 1
+    return if buckets <= 1
+    mid = left + (buckets >> 1) * step
+    quickselect(ptr, left, right, mid)
+    multi_select(ptr, left, mid - 1, step) if mid - 1 - left >= step
+    multi_select(ptr, mid, right, step) if right - mid >= step
+  end
+
+  private def self.quickselect(ptr : Pointer(SortItem), left : Int32, right : Int32, k : Int32) : Nil
+    while right > left
+      if right - left > 600
+        n = (right - left + 1).to_f64
+        i_f = (k - left + 1).to_f64
+        z = Math.log(n)
+        s = 0.5 * Math.exp(2.0 * z / 3.0)
+        sd = 0.5 * Math.sqrt(z * s * (n - s) / n) * (i_f - n * 0.5 < 0.0 ? -1.0 : 1.0)
+        new_left = Math.max(left, (k.to_f64 - i_f * s / n + sd).floor.to_i32)
+        new_right = Math.min(right, (k.to_f64 + (n - i_f) * s / n + sd).floor.to_i32)
+        quickselect(ptr, new_left, new_right, k)
+      end
+
+      t = ptr[k].key
+      i = left
+      j = right
+
+      tmp = ptr[left]
+      ptr[left] = ptr[k]
+      ptr[k] = tmp
+      if ptr[right].key > t
+        tmp = ptr[left]
+        ptr[left] = ptr[right]
+        ptr[right] = tmp
+      end
+
+      while i < j
+        tmp = ptr[i]
+        ptr[i] = ptr[j]
+        ptr[j] = tmp
+        i += 1
+        j -= 1
+        while ptr[i].key < t
+          i += 1
+        end
+        while ptr[j].key > t
+          j -= 1
+        end
+      end
+
+      if ptr[left].key == t
+        tmp = ptr[left]
+        ptr[left] = ptr[j]
+        ptr[j] = tmp
+      else
+        j += 1
+        tmp = ptr[j]
+        ptr[j] = ptr[right]
+        ptr[right] = tmp
+      end
+
+      if j <= k
+        left = j + 1
+      end
+      if k <= j
+        right = j - 1
+      end
+    end
+  end
+
   # Sort-Tile-Recursive (STR) bulk loader constructing a tightly packed,
-  # minimal-overlap R-Tree from `entries` in O(N log N) time.
+  # minimal-overlap R-Tree from `entries` in O(N log N) time using multi-way
+  # Floyd-Rivest selection on compact 16-byte sort keys.
   def self.bulk_load(entries : Array({BBox, T}), max_entries : Int32 = 16) : RTree(T)
     tree = new(max_entries: max_entries)
     return tree if entries.empty?
 
-    entries.each { |bb, _| validate_bbox!(bb) }
-
     m = tree.max_entries
+    cap = m + 1
     n = entries.size
-    # 1. Pack leaf nodes via STR: sort by X-center, slice into sqrt(ceil(N/M))
-    #    vertical strips, sort each strip by Y-center, group by M.
+    eptr = entries.to_unsafe
+
+    x_items = Pointer(SortItem).malloc(n)
+    i = 0
+    while i < n
+      bb = eptr[i][0]
+      if bb.min_x.nan? || bb.min_y.nan? || bb.max_x.nan? || bb.max_y.nan? ||
+         bb.min_x > bb.max_x || bb.min_y > bb.max_y
+        raise ArgumentError.new("RTree requires a non-empty BBox without NaN coordinates")
+      end
+      x_items[i] = SortItem.new(bb.min_x + bb.max_x, i)
+      i += 1
+    end
+
     leaf_count = (n + m - 1) // m
+    # Compute exact total internal node count across all levels upward for slab allocation
+    internal_count = 0
+    lvl = leaf_count
+    while lvl > 1
+      lvl = (lvl + m - 1) // m
+      internal_count += lvl
+    end
+    total_nodes = leaf_count + internal_count
+
+    bbox_slab = Pointer(BBox).malloc(total_nodes * cap)
+    val_slab = Pointer(T).malloc(leaf_count * cap)
+    child_slab = internal_count > 0 ? Pointer(Node(T)).malloc(internal_count * cap) : Pointer(Node(T)).null
+    bbox_off = 0
+    val_off = 0
+    child_off = 0
+    null_children = Pointer(Node(T)).null
+    null_vals = Pointer(T).null
+
     slices = Math.max(1, Math.sqrt(leaf_count.to_f64).ceil.to_i32)
     slice_cap = slices * m
 
-    sorted = entries.dup
-    sorted.sort! do |a, b|
-      cx_a = a[0].min_x + a[0].max_x
-      cx_b = b[0].min_x + b[0].max_x
-      cmp = cx_a <=> cx_b
-      cmp != 0 ? cmp : ((a[0].min_y + a[0].max_y) <=> (b[0].min_y + b[0].max_y))
-    end
+    multi_select(x_items, 0, n - 1, slice_cap) if n > slice_cap
 
+    y_items = Pointer(SortItem).malloc(Math.min(slice_cap, n))
     nodes = Array(Node(T)).new(leaf_count)
+
     pos = 0
     while pos < n
-      slice_end = Math.min(pos + slice_cap, n)
-      # Sort this vertical slice by Y-center
+      slice_end = pos + slice_cap
+      slice_end = n if slice_end > n
       slice_len = slice_end - pos
-      if slice_len > 1
-        sub = sorted[pos, slice_len]
-        sub.sort! { |a, b| (a[0].min_y + a[0].max_y) <=> (b[0].min_y + b[0].max_y) }
-        slice_len.times { |k| sorted[pos + k] = sub[k] }
+
+      j = 0
+      while j < slice_len
+        orig_idx = x_items[pos + j].idx
+        bb = eptr[orig_idx][0]
+        y_items[j] = SortItem.new(bb.min_y + bb.max_y, orig_idx)
+        j += 1
       end
 
-      k = pos
-      while k < slice_end
-        group_end = Math.min(k + m, slice_end)
-        leaf = Node(T).new(leaf: true, capacity: m + 1)
-        j = k
-        while j < group_end
-          bb, val = sorted[j]
-          leaf.bboxes << bb
-          leaf.values << val
-          j += 1
+      multi_select(y_items, 0, slice_len - 1, m) if slice_len > m
+
+      k = 0
+      while k < slice_len
+        g_end = k + m
+        g_end = slice_len if g_end > slice_len
+        lbboxes = bbox_slab + bbox_off
+        lvals = val_slab + val_off
+        bbox_off += cap
+        val_off += cap
+        leaf = Node(T).new(true, cap, lbboxes, lvals, null_children)
+
+        first_entry = eptr[y_items[k].idx]
+        bb0 = first_entry[0]
+        b_min_x = bb0.min_x
+        b_min_y = bb0.min_y
+        b_max_x = bb0.max_x
+        b_max_y = bb0.max_y
+        lbboxes[0] = bb0
+        lvals[0] = first_entry[1]
+
+        out_i = 1
+        j2 = k + 1
+        while j2 < g_end
+          entry = eptr[y_items[j2].idx]
+          bb = entry[0]
+          lbboxes[out_i] = bb
+          lvals[out_i] = entry[1]
+          b_min_x = bb.min_x if bb.min_x < b_min_x
+          b_min_y = bb.min_y if bb.min_y < b_min_y
+          b_max_x = bb.max_x if bb.max_x > b_max_x
+          b_max_y = bb.max_y if bb.max_y > b_max_y
+          out_i += 1
+          j2 += 1
         end
-        leaf.recompute_bbox
+        leaf.count = out_i
+        leaf.bbox = BBox.new(b_min_x, b_min_y, b_max_x, b_max_y)
         nodes << leaf
-        k = group_end
+        k = g_end
       end
       pos = slice_end
     end
 
-    # 2. Recursively pack internal levels upward using STR until a single root remains.
     while nodes.size > 1
       nn = nodes.size
       parent_count = (nn + m - 1) // m
       pslices = Math.max(1, Math.sqrt(parent_count.to_f64).ceil.to_i32)
       pslice_cap = pslices * m
 
-      nodes.sort! do |a, b|
-        cx_a = a.bbox.min_x + a.bbox.max_x
-        cx_b = b.bbox.min_x + b.bbox.max_x
-        cmp = cx_a <=> cx_b
-        cmp != 0 ? cmp : ((a.bbox.min_y + a.bbox.max_y) <=> (b.bbox.min_y + b.bbox.max_y))
+      nptr = nodes.to_unsafe
+      i = 0
+      while i < nn
+        bb = nptr[i].bbox
+        x_items[i] = SortItem.new(bb.min_x + bb.max_x, i)
+        i += 1
       end
+      multi_select(x_items, 0, nn - 1, pslice_cap) if nn > pslice_cap
 
       parents = Array(Node(T)).new(parent_count)
       p_pos = 0
       while p_pos < nn
-        p_end = Math.min(p_pos + pslice_cap, nn)
+        p_end = p_pos + pslice_cap
+        p_end = nn if p_end > nn
         p_len = p_end - p_pos
-        if p_len > 1
-          sub_n = nodes[p_pos, p_len]
-          sub_n.sort! { |a, b| (a.bbox.min_y + a.bbox.max_y) <=> (b.bbox.min_y + b.bbox.max_y) }
-          p_len.times { |k| nodes[p_pos + k] = sub_n[k] }
-        end
 
-        k = p_pos
-        while k < p_end
-          g_end = Math.min(k + m, p_end)
-          parent = Node(T).new(leaf: false, capacity: m + 1)
-          j = k
-          while j < g_end
-            child = nodes[j]
-            parent.bboxes << child.bbox
-            parent.children << child
-            j += 1
+        j = 0
+        while j < p_len
+          ni = x_items[p_pos + j].idx
+          bb = nptr[ni].bbox
+          y_items[j] = SortItem.new(bb.min_y + bb.max_y, ni)
+          j += 1
+        end
+        multi_select(y_items, 0, p_len - 1, m) if p_len > m
+
+        k = 0
+        while k < p_len
+          g_end = k + m
+          g_end = p_len if g_end > p_len
+          pbboxes = bbox_slab + bbox_off
+          pchildren = child_slab + child_off
+          bbox_off += cap
+          child_off += cap
+          parent = Node(T).new(false, cap, pbboxes, null_vals, pchildren)
+
+          c0 = nptr[y_items[k].idx]
+          bb0 = c0.bbox
+          b_min_x = bb0.min_x
+          b_min_y = bb0.min_y
+          b_max_x = bb0.max_x
+          b_max_y = bb0.max_y
+          pbboxes[0] = bb0
+          pchildren[0] = c0
+
+          out_i = 1
+          j2 = k + 1
+          while j2 < g_end
+            child = nptr[y_items[j2].idx]
+            bb = child.bbox
+            pbboxes[out_i] = bb
+            pchildren[out_i] = child
+            b_min_x = bb.min_x if bb.min_x < b_min_x
+            b_min_y = bb.min_y if bb.min_y < b_min_y
+            b_max_x = bb.max_x if bb.max_x > b_max_x
+            b_max_y = bb.max_y if bb.max_y > b_max_y
+            out_i += 1
+            j2 += 1
           end
-          parent.recompute_bbox
+          parent.count = out_i
+          parent.bbox = BBox.new(b_min_x, b_min_y, b_max_x, b_max_y)
           parents << parent
           k = g_end
         end
@@ -317,13 +568,22 @@ class RTree(T)
       nodes = parents
     end
 
-    tree.set_bulk_root(nodes[0], n)
+    tree.set_bulk_root(nodes[0], n, bbox_slab, val_slab, child_slab)
     tree
   end
 
-  protected def set_bulk_root(root : Node(T), count : Int32) : Nil
+  protected def set_bulk_root(
+    root : Node(T),
+    count : Int32,
+    bbox_slab : Pointer(BBox),
+    val_slab : Pointer(T),
+    child_slab : Pointer(Node(T)),
+  ) : Nil
     @root = root
     @size = count
+    @bulk_bbox_slab = bbox_slab
+    @bulk_val_slab = val_slab
+    @bulk_child_slab = child_slab
   end
 
   # Inserts `value` indexed by `bbox`.
@@ -333,11 +593,9 @@ class RTree(T)
     @size += 1
     if split_node
       new_root = Node(T).new(leaf: false, capacity: @max_entries + 1)
-      new_root.bboxes << @root.bbox
-      new_root.children << @root
-      new_root.bboxes << split_node.bbox
-      new_root.children << split_node
-      new_root.bbox = @root.bbox.expand(split_node.bbox)
+      new_root.push_child(@root.bbox, @root)
+      new_root.push_child(split_node.bbox, split_node)
+      new_root.bbox = @root.bbox.expand_unchecked(split_node.bbox)
       @root = new_root
     end
   end
@@ -357,12 +615,10 @@ class RTree(T)
       return true
     end
 
-    # Collapse redundant single-child internal root
-    while !@root.leaf? && @root.children.size == 1
+    while !@root.leaf? && @root.count == 1
       @root = @root.children[0]
     end
 
-    # Reinsert orphaned leaf entries from underflowed nodes
     unless orphans.empty?
       @size -= orphans.size
       orphans.each do |obb, oval|
@@ -379,14 +635,16 @@ class RTree(T)
     value : T,
     orphans : Array({BBox, T}),
   ) : Bool
+    n = node.count
+    bptr = node.bboxes
+
     if node.leaf?
-      n = node.bboxes.size
+      vptr = node.values
       i = 0
       while i < n
-        if node.bboxes[i] == bbox && node.values[i] == value
-          node.bboxes.delete_at(i)
-          node.values.delete_at(i)
-          node.recompute_bbox unless node.bboxes.empty?
+        if bptr[i] == bbox && vptr[i] == value
+          node.delete_leaf_at(i)
+          node.recompute_bbox unless node.empty?
           return true
         end
         i += 1
@@ -394,21 +652,21 @@ class RTree(T)
       return false
     end
 
-    n = node.children.size
+    cptr = node.children
+    bx0 = bbox.min_x; by0 = bbox.min_y; bx1 = bbox.max_x; by1 = bbox.max_y
     i = 0
     while i < n
-      if node.bboxes[i].intersects?(bbox)
-        child = node.children[i]
+      bb = bptr[i]
+      if bb.max_x >= bx0 && bb.min_x <= bx1 && bb.max_y >= by0 && bb.min_y <= by1
+        child = cptr[i]
         if delete_recursive(child, bbox, value, orphans)
-          if child.bboxes.size < @min_entries
-            # Underflow: detach child and collect all its leaf entries for reinsertion
-            node.children.delete_at(i)
-            node.bboxes.delete_at(i)
+          if child.count < @min_entries
+            node.delete_child_at(i)
             collect_leaf_entries(child, orphans)
           else
-            node.bboxes[i] = child.bbox
+            bptr[i] = child.bbox
           end
-          node.recompute_bbox unless node.bboxes.empty?
+          node.recompute_bbox unless node.empty?
           return true
         end
       end
@@ -418,27 +676,295 @@ class RTree(T)
   end
 
   private def collect_leaf_entries(node : Node(T), acc : Array({BBox, T})) : Nil
+    n = node.count
     if node.leaf?
-      node.bboxes.size.times do |i|
-        acc << {node.bboxes[i], node.values[i]}
+      bptr = node.bboxes
+      vptr = node.values
+      i = 0
+      while i < n
+        acc << {bptr[i], vptr[i]}
+        i += 1
       end
     else
-      node.children.each { |c| collect_leaf_entries(c, acc) }
+      cptr = node.children
+      i = 0
+      while i < n
+        collect_leaf_entries(cptr[i], acc)
+        i += 1
+      end
     end
   end
 
   # Returns all values whose bounding boxes intersect `bbox`.
   def query(bbox : BBox) : Array(T)
-    return [] of T if @size == 0 || bbox.empty? || !@root.bbox.intersects?(bbox)
-    results = Array(T).new(16)
-    query_node(@root, bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y, results)
-    results
+    return [] of T if @size == 0 || bbox.empty?
+    q_min_x = bbox.min_x
+    q_min_y = bbox.min_y
+    q_max_x = bbox.max_x
+    q_max_y = bbox.max_y
+    rb = @root.bbox
+    return [] of T if rb.max_x < q_min_x || rb.min_x > q_max_x || rb.max_y < q_min_y || rb.min_y > q_max_y
+
+    query_iterative(q_min_x, q_min_y, q_max_x, q_max_y)
   end
 
   # Returns all values whose bounding boxes contain point `(x, y)`.
   def query_point(x : Float64, y : Float64) : Array(T)
-    return [] of T if x.nan? || y.nan?
-    query(BBox.new(x, y, x, y))
+    return [] of T if @size == 0 || x.nan? || y.nan?
+    rb = @root.bbox
+    return [] of T if x < rb.min_x || x > rb.max_x || y < rb.min_y || y > rb.max_y
+
+    query_iterative(x, y, x, y)
+  end
+
+  # Computes a bitmask (bit i = 1 iff bboxes[i] intersects query box) for n <= 64
+  # with zero branches per entry using NEON on aarch64.
+  @[AlwaysInline]
+  private def bbox_intersect_mask(
+    bptr : Pointer(BBox),
+    n : Int32,
+    q_min_x : Float64,
+    q_min_y : Float64,
+    q_max_x : Float64,
+    q_max_y : Float64,
+  ) : UInt64
+    {% if flag?(:aarch64) %}
+      mask = 0_u64
+      bit = 1_u64
+      count = n.to_u64
+      asm(
+        "fmov d0, ${1:d}\n" \
+        "fmov d1, ${2:d}\n" \
+        "ins v0.d[1], v1.d[0]\n" \
+        "fmov d2, ${3:d}\n" \
+        "fmov d3, ${4:d}\n" \
+        "ins v2.d[1], v3.d[0]\n" \
+        "mov x9, $5\n" \
+        "mov x10, $6\n" \
+        "mov x11, #0\n" \
+        "mov x12, #1\n" \
+        "cbz x10, 2f\n" \
+        "1:\n" \
+        "ldp q4, q5, [x9], #32\n" \
+        "fcmge v4.2d, v2.2d, v4.2d\n" \
+        "fcmge v5.2d, v5.2d, v0.2d\n" \
+        "and v4.16b, v4.16b, v5.16b\n" \
+        "umov x13, v4.d[0]\n" \
+        "umov x14, v4.d[1]\n" \
+        "and x13, x13, x14\n" \
+        "and x13, x13, x12\n" \
+        "orr x11, x11, x13\n" \
+        "lsl x12, x12, #1\n" \
+        "subs x10, x10, #1\n" \
+        "b.ne 1b\n" \
+        "2:\n" \
+        "mov $0, x11\n"
+              : "=&r"(mask)
+              : "w"(q_min_x), "w"(q_min_y), "w"(q_max_x), "w"(q_max_y), "r"(bptr), "r"(count)
+              : "x9", "x10", "x11", "x12", "x13", "x14",
+                "v0", "v1", "v2", "v3", "v4", "v5", "cc", "memory"
+      )
+      mask
+    {% else %}
+      mask = 0_u64
+      i = 0
+      while i < n
+        bb = bptr[i]
+        if (bb.max_x >= q_min_x) & (bb.min_x <= q_max_x) &
+             (bb.max_y >= q_min_y) & (bb.min_y <= q_max_y)
+          mask |= (1_u64 << i)
+        end
+        i += 1
+      end
+      mask
+    {% end %}
+  end
+
+  # Computes squared Euclidean distance from (x, y) to each bbox in bptr[0...n]
+  # into out_dists[0...n] using branchless NEON SIMD on aarch64.
+  @[AlwaysInline]
+  private def batch_min_dist_sq(
+    bptr : Pointer(BBox),
+    n : Int32,
+    x : Float64,
+    y : Float64,
+    out_dists : Pointer(Float64),
+  ) : Nil
+    {% if flag?(:aarch64) %}
+      count = n.to_u64
+      asm(
+        "fmov d0, ${0:d}\n" \
+        "fmov d1, ${1:d}\n" \
+        "ins v0.d[1], v1.d[0]\n" \
+        "movi v1.2d, #0\n" \
+        "mov x9, $2\n" \
+        "mov x10, $3\n" \
+        "mov x11, $4\n" \
+        "cbz x11, 2f\n" \
+        "1:\n" \
+        "ldp q2, q3, [x9], #32\n" \
+        "fsub v2.2d, v2.2d, v0.2d\n" \
+        "fsub v3.2d, v0.2d, v3.2d\n" \
+        "fmaxnm v2.2d, v2.2d, v3.2d\n" \
+        "fmaxnm v2.2d, v2.2d, v1.2d\n" \
+        "fmul v2.2d, v2.2d, v2.2d\n" \
+        "faddp d2, v2.2d\n" \
+        "str d2, [x10], #8\n" \
+        "subs x11, x11, #1\n" \
+        "b.ne 1b\n" \
+        "2:\n"
+              :
+: "w"(x), "w"(y), "r"(bptr), "r"(out_dists), "r"(count)
+              : "x9", "x10", "x11", "v0", "v1", "v2", "v3", "cc", "memory"
+      )
+    {% else %}
+      i = 0
+      while i < n
+        out_dists[i] = bptr[i].min_dist_sq_unchecked(x, y)
+        i += 1
+      end
+    {% end %}
+  end
+
+  private def query_iterative(
+    q_min_x : Float64,
+    q_min_y : Float64,
+    q_max_x : Float64,
+    q_max_y : Float64,
+  ) : Array(T)
+    stack = uninitialized StaticArray(Node(T), 64)
+    sptr = stack.to_unsafe
+    sptr[0] = @root
+    sp = 1
+    overflow : Array(Node(T))? = nil
+
+    inline_res = uninitialized StaticArray(T, 64)
+    rptr = inline_res.to_unsafe
+    rcount = 0
+    heap_res : Array(T)? = nil
+
+    loop do
+      node = if sp > 0
+               sp -= 1
+               sptr[sp]
+             elsif (ov = overflow) && !ov.empty?
+               ov.pop
+             else
+               break
+             end
+
+      n = node.count
+      bptr = node.bboxes
+
+      if n <= 64
+        mask = bbox_intersect_mask(bptr, n, q_min_x, q_min_y, q_max_x, q_max_y)
+        next if mask == 0_u64
+
+        if node.leaf?
+          vptr = node.values
+          if hr = heap_res
+            while mask != 0_u64
+              idx = mask.trailing_zeros_count.to_i32
+              mask &= mask &- 1_u64
+              hr << vptr[idx]
+            end
+          else
+            while mask != 0_u64
+              idx = mask.trailing_zeros_count.to_i32
+              mask &= mask &- 1_u64
+              if rcount < 64
+                rptr[rcount] = vptr[idx]
+                rcount += 1
+              else
+                hr2 = Array(T).new(128)
+                k = 0
+                while k < 64
+                  hr2 << rptr[k]
+                  k += 1
+                end
+                hr2 << vptr[idx]
+                heap_res = hr2
+                while mask != 0_u64
+                  idx2 = mask.trailing_zeros_count.to_i32
+                  mask &= mask &- 1_u64
+                  hr2 << vptr[idx2]
+                end
+                break
+              end
+            end
+          end
+        else
+          cptr = node.children
+          while mask != 0_u64
+            idx = mask.trailing_zeros_count.to_i32
+            mask &= mask &- 1_u64
+            if sp < 64
+              sptr[sp] = cptr[idx]
+              sp += 1
+            else
+              ov = overflow || (overflow = Array(Node(T)).new(32))
+              ov << cptr[idx]
+            end
+          end
+        end
+      else
+        if node.leaf?
+          vptr = node.values
+          hr = heap_res
+          i = 0
+          while i < n
+            bb = bptr[i]
+            if (bb.max_x >= q_min_x) & (bb.min_x <= q_max_x) &
+                 (bb.max_y >= q_min_y) & (bb.min_y <= q_max_y)
+              if hr
+                hr << vptr[i]
+              elsif rcount < 64
+                rptr[rcount] = vptr[i]
+                rcount += 1
+              else
+                hr = Array(T).new(128)
+                k = 0
+                while k < 64
+                  hr << rptr[k]
+                  k += 1
+                end
+                hr << vptr[i]
+                heap_res = hr
+              end
+            end
+            i += 1
+          end
+        else
+          cptr = node.children
+          i = 0
+          while i < n
+            bb = bptr[i]
+            if (bb.max_x >= q_min_x) & (bb.min_x <= q_max_x) &
+                 (bb.max_y >= q_min_y) & (bb.min_y <= q_max_y)
+              if sp < 64
+                sptr[sp] = cptr[i]
+                sp += 1
+              else
+                ov = overflow || (overflow = Array(Node(T)).new(32))
+                ov << cptr[i]
+              end
+            end
+            i += 1
+          end
+        end
+      end
+    end
+
+    if hr = heap_res
+      hr
+    elsif rcount == 0
+      [] of T
+    else
+      Array(T).build(rcount) do |buf|
+        buf.copy_from(rptr, rcount)
+        rcount
+      end
+    end
   end
 
   # Returns up to `k` nearest `{value, distance}` pairs ordered by ascending
@@ -451,36 +977,112 @@ class RTree(T)
     heap.into_sorted_results
   end
 
-  private def query_node(
-    node : Node(T),
-    q_min_x : Float64,
-    q_min_y : Float64,
-    q_max_x : Float64,
-    q_max_y : Float64,
-    results : Array(T),
-  ) : Nil
-    bboxes = node.bboxes
-    n = bboxes.size
-    bptr = bboxes.to_unsafe
-    if node.leaf?
-      vptr = node.values.to_unsafe
+  # Computes squared Euclidean distance from (x, y) to each bbox in bptr[0...n]
+  # into out_dists[0...n] and returns a bitmask of indices with d2 < limit.
+  @[AlwaysInline]
+  private def batch_min_dist_sq_mask(
+    bptr : Pointer(BBox),
+    n : Int32,
+    x : Float64,
+    y : Float64,
+    limit : Float64,
+    out_dists : Pointer(Float64),
+  ) : UInt64
+    {% if flag?(:aarch64) %}
+      mask = 0_u64
+      count = n.to_u64
+      asm(
+        "fmov d0, ${1:d}\n" \
+        "fmov d1, ${2:d}\n" \
+        "ins v0.d[1], v1.d[0]\n" \
+        "movi v1.2d, #0\n" \
+        "fmov d5, ${3:d}\n" \
+        "mov x9, $4\n" \
+        "mov x10, $5\n" \
+        "mov x11, $6\n" \
+        "mov x12, #0\n" \
+        "mov x13, #1\n" \
+        "cbz x11, 2f\n" \
+        "1:\n" \
+        "ldp q2, q3, [x9], #32\n" \
+        "fsub v2.2d, v2.2d, v0.2d\n" \
+        "fsub v3.2d, v0.2d, v3.2d\n" \
+        "fmaxnm v2.2d, v2.2d, v3.2d\n" \
+        "fmaxnm v2.2d, v2.2d, v1.2d\n" \
+        "fmul v2.2d, v2.2d, v2.2d\n" \
+        "faddp d2, v2.2d\n" \
+        "str d2, [x10], #8\n" \
+        "fcmgt d4, d5, d2\n" \
+        "fmov x14, d4\n" \
+        "and x14, x14, x13\n" \
+        "orr x12, x12, x14\n" \
+        "lsl x13, x13, #1\n" \
+        "subs x11, x11, #1\n" \
+        "b.ne 1b\n" \
+        "2:\n" \
+        "mov $0, x12\n"
+              : "=&r"(mask)
+              : "w"(x), "w"(y), "w"(limit), "r"(bptr), "r"(out_dists), "r"(count)
+              : "x9", "x10", "x11", "x12", "x13", "x14",
+                "v0", "v1", "v2", "v3", "v4", "v5", "cc", "memory"
+      )
+      mask
+    {% else %}
+      mask = 0_u64
       i = 0
       while i < n
-        bb = bptr[i]
-        if bb.max_x >= q_min_x && bb.min_x <= q_max_x &&
-           bb.max_y >= q_min_y && bb.min_y <= q_max_y
-          results << vptr[i]
-        end
+        d2 = bptr[i].min_dist_sq_unchecked(x, y)
+        out_dists[i] = d2
+        mask |= (1_u64 << i) if d2 < limit
         i += 1
       end
+      mask
+    {% end %}
+  end
+
+  private def nearest_leaf(node : Node(T), x : Float64, y : Float64, heap_ptr : Pointer(TopKHeap(T))) : Nil
+    n = node.count
+    bptr = node.bboxes
+    vptr = node.values
+    if n <= 32
+      raw_d = uninitialized StaticArray(Float64, 32)
+      rdptr = raw_d.to_unsafe
+      if heap_ptr.value.full?
+        limit = heap_ptr.value.max_dist_sq
+        mask = batch_min_dist_sq_mask(bptr, n, x, y, limit, rdptr)
+        return if mask == 0_u64
+        while mask != 0_u64
+          idx = mask.trailing_zeros_count.to_i32
+          mask &= mask &- 1_u64
+          d2 = rdptr[idx]
+          if d2 < limit
+            heap_ptr.value.consider(d2, vptr[idx])
+            limit = heap_ptr.value.max_dist_sq
+          end
+        end
+      else
+        batch_min_dist_sq(bptr, n, x, y, rdptr)
+        limit = heap_ptr.value.max_dist_sq
+        i = 0
+        while i < n
+          d2 = rdptr[i]
+          if d2 < limit || !heap_ptr.value.full?
+            heap_ptr.value.consider(d2, vptr[i])
+            limit = heap_ptr.value.max_dist_sq
+          end
+          i += 1
+        end
+      end
     else
-      cptr = node.children.to_unsafe
+      limit = heap_ptr.value.max_dist_sq
+      full = heap_ptr.value.full?
       i = 0
       while i < n
-        bb = bptr[i]
-        if bb.max_x >= q_min_x && bb.min_x <= q_max_x &&
-           bb.max_y >= q_min_y && bb.min_y <= q_max_y
-          query_node(cptr[i], q_min_x, q_min_y, q_max_x, q_max_y, results)
+        d2 = bptr[i].min_dist_sq_unchecked(x, y)
+        if d2 < limit || !full
+          heap_ptr.value.consider(d2, vptr[i])
+          limit = heap_ptr.value.max_dist_sq
+          full = heap_ptr.value.full?
         end
         i += 1
       end
@@ -488,64 +1090,78 @@ class RTree(T)
   end
 
   private def nearest_dfs(node : Node(T), x : Float64, y : Float64, heap_ptr : Pointer(TopKHeap(T))) : Nil
-    bboxes = node.bboxes
-    n = bboxes.size
-    bptr = bboxes.to_unsafe
-
     if node.leaf?
-      vptr = node.values.to_unsafe
-      i = 0
-      while i < n
-        d2 = bptr[i].min_dist_sq(x, y)
-        if d2 < heap_ptr.value.max_dist_sq || !heap_ptr.value.full?
-          heap_ptr.value.consider(d2, vptr[i])
-        end
-        i += 1
-      end
+      nearest_leaf(node, x, y, heap_ptr)
       return
     end
 
-    cptr = node.children.to_unsafe
+    n = node.count
+    bptr = node.bboxes
+    cptr = node.children
     if n <= 32
+      int_d = uninitialized StaticArray(Float64, 32)
+      idptr = int_d.to_unsafe
       dists = uninitialized StaticArray(Float64, 32)
       idxs = uninitialized StaticArray(Int32, 32)
+      dptr = dists.to_unsafe
+      iptr = idxs.to_unsafe
       count = 0
-      limit = heap_ptr.value.max_dist_sq
-      full = heap_ptr.value.full?
 
-      i = 0
-      while i < n
-        d2 = bptr[i].min_dist_sq(x, y)
-        if !full || d2 < limit
-          # Insertion sort into ascending distance order
+      if heap_ptr.value.full?
+        limit = heap_ptr.value.max_dist_sq
+        mask = batch_min_dist_sq_mask(bptr, n, x, y, limit, idptr)
+        return if mask == 0_u64
+        while mask != 0_u64
+          i = mask.trailing_zeros_count.to_i32
+          mask &= mask &- 1_u64
+          d2 = idptr[i]
           pos = count
-          while pos > 0 && dists.to_unsafe[pos - 1] > d2
-            dists.to_unsafe[pos] = dists.to_unsafe[pos - 1]
-            idxs.to_unsafe[pos] = idxs.to_unsafe[pos - 1]
+          while pos > 0 && dptr[pos - 1] > d2
+            dptr[pos] = dptr[pos - 1]
+            iptr[pos] = iptr[pos - 1]
             pos -= 1
           end
-          dists.to_unsafe[pos] = d2
-          idxs.to_unsafe[pos] = i
+          dptr[pos] = d2
+          iptr[pos] = i
           count += 1
         end
-        i += 1
+      else
+        batch_min_dist_sq(bptr, n, x, y, idptr)
+        i = 0
+        while i < n
+          d2 = idptr[i]
+          pos = count
+          while pos > 0 && dptr[pos - 1] > d2
+            dptr[pos] = dptr[pos - 1]
+            iptr[pos] = iptr[pos - 1]
+            pos -= 1
+          end
+          dptr[pos] = d2
+          iptr[pos] = i
+          count += 1
+          i += 1
+        end
       end
 
       j = 0
       while j < count
-        d2 = dists.to_unsafe[j]
+        d2 = dptr[j]
         break if heap_ptr.value.full? && d2 >= heap_ptr.value.max_dist_sq
-        nearest_dfs(cptr[idxs.to_unsafe[j]], x, y, heap_ptr)
+        child = cptr[iptr[j]]
+        if child.leaf?
+          nearest_leaf(child, x, y, heap_ptr)
+        else
+          nearest_dfs(child, x, y, heap_ptr)
+        end
         j += 1
       end
     else
-      # Fallback for max_entries > 32
       cands = Array({Float64, Int32}).new(n)
       limit = heap_ptr.value.max_dist_sq
       full = heap_ptr.value.full?
       i = 0
       while i < n
-        d2 = bptr[i].min_dist_sq(x, y)
+        d2 = bptr[i].min_dist_sq_unchecked(x, y)
         cands << {d2, i} if !full || d2 < limit
         i += 1
       end
@@ -559,41 +1175,40 @@ class RTree(T)
 
   private def insert_recursive(node : Node(T), bbox : BBox, value : T) : Node(T)?
     if node.leaf?
-      node.bbox = node.bboxes.empty? ? bbox : node.bbox.expand(bbox)
-      node.bboxes << bbox
-      node.values << value
-      if node.bboxes.size > @max_entries
+      node.bbox = node.empty? ? bbox : node.bbox.expand_unchecked(bbox)
+      node.push_leaf(bbox, value)
+      if node.count > @max_entries
         return split_leaf(node)
       end
       nil
     else
       child_idx = choose_child_index(node, bbox)
-      child = node.children.unsafe_fetch(child_idx)
+      child = node.children[child_idx]
       split_child = insert_recursive(child, bbox, value)
       node.bboxes[child_idx] = child.bbox
       if split_child
-        node.bboxes << split_child.bbox
-        node.children << split_child
-        if node.bboxes.size > @max_entries
+        node.push_child(split_child.bbox, split_child)
+        if node.count > @max_entries
           return split_internal(node)
         else
           node.recompute_bbox
         end
       else
-        node.bbox = node.bbox.expand(bbox)
+        node.bbox = node.bbox.expand_unchecked(bbox)
       end
       nil
     end
   end
 
   private def choose_child_index(node : Node(T), bbox : BBox) : Int32
-    bboxes = node.bboxes
-    n = bboxes.size
-    bptr = bboxes.to_unsafe
+    n = node.count
+    bptr = node.bboxes
+    qx0 = bbox.min_x
+    qy0 = bbox.min_y
+    qx1 = bbox.max_x
+    qy1 = bbox.max_y
 
-    # For parents of leaves (R*-Tree heuristic), minimize overlap enlargement
-    # when fanout is modest; otherwise minimize area enlargement.
-    if node.children.unsafe_fetch(0).leaf? && n <= 32
+    if node.children[0].leaf? && n <= 32
       best_idx = 0
       best_ovl_enl = Float64::INFINITY
       best_area_enl = Float64::INFINITY
@@ -602,29 +1217,61 @@ class RTree(T)
       i = 0
       while i < n
         bb = bptr[i]
-        exp = bb.expand(bbox)
-        ovl_before = 0.0
-        ovl_after = 0.0
+        bx0 = bb.min_x; by0 = bb.min_y; bx1 = bb.max_x; by1 = bb.max_y
+        area_before = (bx1 - bx0) * (by1 - by0)
+
+        if qx0 >= bx0 && qx1 <= bx1 && qy0 >= by0 && qy1 <= by1
+          if 0.0 < best_ovl_enl ||
+             (0.0 == best_ovl_enl && (0.0 < best_area_enl ||
+             (0.0 == best_area_enl && area_before < best_area)))
+            best_idx = i
+            best_ovl_enl = 0.0
+            best_area_enl = 0.0
+            best_area = area_before
+          end
+          i += 1
+          next
+        end
+
+        ex0 = bx0 < qx0 ? bx0 : qx0
+        ey0 = by0 < qy0 ? by0 : qy0
+        ex1 = bx1 > qx1 ? bx1 : qx1
+        ey1 = by1 > qy1 ? by1 : qy1
+
+        ovl_enl = 0.0
         j = 0
         while j < n
           if j != i
             other = bptr[j]
-            ovl_before += overlap_area(bb, other)
-            ovl_after += overlap_area(exp, other)
+            ox0 = other.min_x; ox1 = other.max_x
+            ox_a = (ex1 < ox1 ? ex1 : ox1) - (ex0 > ox0 ? ex0 : ox0)
+            if ox_a > 0.0
+              oy0 = other.min_y; oy1 = other.max_y
+              oy_a = (ey1 < oy1 ? ey1 : oy1) - (ey0 > oy0 ? ey0 : oy0)
+              if oy_a > 0.0
+                ovl_enl += ox_a * oy_a
+                ox_b = (bx1 < ox1 ? bx1 : ox1) - (bx0 > ox0 ? bx0 : ox0)
+                if ox_b > 0.0
+                  oy_b = (by1 < oy1 ? by1 : oy1) - (by0 > oy0 ? by0 : oy0)
+                  ovl_enl -= ox_b * oy_b if oy_b > 0.0
+                end
+                break if ovl_enl > best_ovl_enl
+              end
+            end
           end
           j += 1
         end
-        ovl_enl = ovl_after - ovl_before
-        area_before = bb.area
-        area_enl = exp.area - area_before
 
-        if ovl_enl < best_ovl_enl ||
-           (ovl_enl == best_ovl_enl && (area_enl < best_area_enl ||
-           (area_enl == best_area_enl && area_before < best_area)))
-          best_idx = i
-          best_ovl_enl = ovl_enl
-          best_area_enl = area_enl
-          best_area = area_before
+        if ovl_enl <= best_ovl_enl
+          area_enl = (ex1 - ex0) * (ey1 - ey0) - area_before
+          if ovl_enl < best_ovl_enl ||
+             (ovl_enl == best_ovl_enl && (area_enl < best_area_enl ||
+             (area_enl == best_area_enl && area_before < best_area)))
+            best_idx = i
+            best_ovl_enl = ovl_enl
+            best_area_enl = area_enl
+            best_area = area_before
+          end
         end
         i += 1
       end
@@ -632,16 +1279,22 @@ class RTree(T)
     end
 
     best_idx = 0
-    best_enl = bptr[0].enlargement(bbox)
-    best_area = bptr[0].area
-    i = 1
+    best_enl = Float64::INFINITY
+    best_area = Float64::INFINITY
+    i = 0
     while i < n
       bb = bptr[i]
-      enl = bb.enlargement(bbox)
-      if enl < best_enl || (enl == best_enl && bb.area < best_area)
+      bx0 = bb.min_x; by0 = bb.min_y; bx1 = bb.max_x; by1 = bb.max_y
+      area_before = (bx1 - bx0) * (by1 - by0)
+      ex0 = bx0 < qx0 ? bx0 : qx0
+      ey0 = by0 < qy0 ? by0 : qy0
+      ex1 = bx1 > qx1 ? bx1 : qx1
+      ey1 = by1 > qy1 ? by1 : qy1
+      enl = (ex1 - ex0) * (ey1 - ey0) - area_before
+      if enl < best_enl || (enl == best_enl && area_before < best_area)
         best_idx = i
         best_enl = enl
-        best_area = bb.area
+        best_area = area_before
       end
       i += 1
     end
@@ -661,57 +1314,79 @@ class RTree(T)
     (b.max_x - b.min_x) + (b.max_y - b.min_y)
   end
 
-  # R*-Tree topological axis split: chooses split axis by minimum total margin
-  # across all valid partitions, then split index by minimum overlap (tiebreak area).
-  private def rstar_split_order(bboxes : Array(BBox)) : {Array(Int32), Int32}
-    n = bboxes.size
-    bptr = bboxes.to_unsafe
-
-    # Sort indices along X and Y (min coord, tiebreak max coord)
-    order_x = Array(Int32).new(n) { |i| i }
-    order_x.sort! do |a, b|
-      ba = bptr[a]
-      bb = bptr[b]
-      cmp = ba.min_x <=> bb.min_x
-      cmp != 0 ? cmp : (ba.max_x <=> bb.max_x)
+  @[AlwaysInline]
+  private def sort_indices_x(optr : Pointer(Int32), bptr : Pointer(BBox), n : Int32) : Nil
+    i = 0
+    while i < n
+      optr[i] = i
+      i += 1
     end
-
-    order_y = Array(Int32).new(n) { |i| i }
-    order_y.sort! do |a, b|
-      ba = bptr[a]
-      bb = bptr[b]
-      cmp = ba.min_y <=> bb.min_y
-      cmp != 0 ? cmp : (ba.max_y <=> bb.max_y)
-    end
-
-    margin_x, split_x = evaluate_axis_split(bptr, order_x, n)
-    margin_y, split_y = evaluate_axis_split(bptr, order_y, n)
-
-    if margin_x <= margin_y
-      {order_x, split_x}
-    else
-      {order_y, split_y}
+    i = 1
+    while i < n
+      key = optr[i]
+      bk = bptr[key]
+      k1 = bk.min_x
+      k2 = bk.max_x
+      j = i - 1
+      while j >= 0
+        oj = optr[j]
+        bj = bptr[oj]
+        break unless bj.min_x > k1 || (bj.min_x == k1 && bj.max_x > k2)
+        optr[j + 1] = oj
+        j -= 1
+      end
+      optr[j + 1] = key
+      i += 1
     end
   end
 
-  private def evaluate_axis_split(bptr : Pointer(BBox), order : Array(Int32), n : Int32) : {Float64, Int32}
-    optr = order.to_unsafe
-    prefix = Array(BBox).new(n)
-    cur = bptr[optr[0]]
-    prefix << cur
+  @[AlwaysInline]
+  private def sort_indices_y(optr : Pointer(Int32), bptr : Pointer(BBox), n : Int32) : Nil
+    i = 0
+    while i < n
+      optr[i] = i
+      i += 1
+    end
     i = 1
     while i < n
-      cur = cur.expand(bptr[optr[i]])
-      prefix << cur
+      key = optr[i]
+      bk = bptr[key]
+      k1 = bk.min_y
+      k2 = bk.max_y
+      j = i - 1
+      while j >= 0
+        oj = optr[j]
+        bj = bptr[oj]
+        break unless bj.min_y > k1 || (bj.min_y == k1 && bj.max_y > k2)
+        optr[j + 1] = oj
+        j -= 1
+      end
+      optr[j + 1] = key
+      i += 1
+    end
+  end
+
+  private def evaluate_axis_split_ptr(
+    bptr : Pointer(BBox),
+    optr : Pointer(Int32),
+    prefix : Pointer(BBox),
+    suffix : Pointer(BBox),
+    n : Int32,
+  ) : {Float64, Int32}
+    cur = bptr[optr[0]]
+    prefix[0] = cur
+    i = 1
+    while i < n
+      cur = cur.expand_unchecked(bptr[optr[i]])
+      prefix[i] = cur
       i += 1
     end
 
-    suffix = Array(BBox).new(n, cur)
     cur = bptr[optr[n - 1]]
     suffix[n - 1] = cur
     i = n - 2
     while i >= 0
-      cur = cur.expand(bptr[optr[i]])
+      cur = cur.expand_unchecked(bptr[optr[i]])
       suffix[i] = cur
       i -= 1
     end
@@ -724,11 +1399,11 @@ class RTree(T)
     k = @min_entries
     max_k = n - @min_entries
     while k <= max_k
-      b1 = prefix.unsafe_fetch(k - 1)
-      b2 = suffix.unsafe_fetch(k)
+      b1 = prefix[k - 1]
+      b2 = suffix[k]
       total_margin += margin(b1) + margin(b2)
       ovl = overlap_area(b1, b2)
-      a = b1.area + b2.area
+      a = b1.area_unchecked + b2.area_unchecked
       if ovl < best_ovl || (ovl == best_ovl && a < best_area)
         best_ovl = ovl
         best_area = a
@@ -740,61 +1415,207 @@ class RTree(T)
     {total_margin, best_k}
   end
 
-  private def split_leaf(node : Node(T)) : Node(T)
-    old_bboxes = node.bboxes.dup
-    old_values = node.values.dup
-    order, split_k = rstar_split_order(old_bboxes)
-    n = old_bboxes.size
+  private def rstar_split_order_into(bptr : Pointer(BBox), n : Int32, out_order : Pointer(Int32)) : Int32
+    if n <= 36
+      ox_buf = uninitialized StaticArray(Int32, 36)
+      oy_buf = uninitialized StaticArray(Int32, 36)
+      pre_buf = uninitialized StaticArray(BBox, 36)
+      suf_buf = uninitialized StaticArray(BBox, 36)
 
-    node.bboxes.clear
-    node.values.clear
+      ox = ox_buf.to_unsafe
+      oy = oy_buf.to_unsafe
+      sort_indices_x(ox, bptr, n)
+      sort_indices_y(oy, bptr, n)
+
+      margin_x, split_x = evaluate_axis_split_ptr(bptr, ox, pre_buf.to_unsafe, suf_buf.to_unsafe, n)
+      margin_y, split_y = evaluate_axis_split_ptr(bptr, oy, pre_buf.to_unsafe, suf_buf.to_unsafe, n)
+
+      if margin_x <= margin_y
+        out_order.copy_from(ox, n)
+        split_x
+      else
+        out_order.copy_from(oy, n)
+        split_y
+      end
+    else
+      ox_arr = Array(Int32).new(n) { |i| i }
+      ox_arr.sort! do |a, b|
+        ba = bptr[a]; bb = bptr[b]
+        cmp = ba.min_x <=> bb.min_x
+        cmp != 0 ? cmp : (ba.max_x <=> bb.max_x)
+      end
+      oy_arr = Array(Int32).new(n) { |i| i }
+      oy_arr.sort! do |a, b|
+        ba = bptr[a]; bb = bptr[b]
+        cmp = ba.min_y <=> bb.min_y
+        cmp != 0 ? cmp : (ba.max_y <=> bb.max_y)
+      end
+      pre_arr = Pointer(BBox).malloc(n)
+      suf_arr = Pointer(BBox).malloc(n)
+      margin_x, split_x = evaluate_axis_split_ptr(bptr, ox_arr.to_unsafe, pre_arr, suf_arr, n)
+      margin_y, split_y = evaluate_axis_split_ptr(bptr, oy_arr.to_unsafe, pre_arr, suf_arr, n)
+
+      if margin_x <= margin_y
+        out_order.copy_from(ox_arr.to_unsafe, n)
+        split_x
+      else
+        out_order.copy_from(oy_arr.to_unsafe, n)
+        split_y
+      end
+    end
+  end
+
+  private def split_leaf(node : Node(T)) : Node(T)
+    n = node.count
     sibling = Node(T).new(leaf: true, capacity: @max_entries + 1)
 
-    i = 0
-    while i < split_k
-      idx = order.unsafe_fetch(i)
-      node.bboxes << old_bboxes.unsafe_fetch(idx)
-      node.values << old_values.unsafe_fetch(idx)
-      i += 1
-    end
-    while i < n
-      idx = order.unsafe_fetch(i)
-      sibling.bboxes << old_bboxes.unsafe_fetch(idx)
-      sibling.values << old_values.unsafe_fetch(idx)
-      i += 1
+    if n <= 36
+      order_buf = uninitialized StaticArray(Int32, 36)
+      old_bb = uninitialized StaticArray(BBox, 36)
+      old_vals = uninitialized StaticArray(T, 36)
+
+      split_k = rstar_split_order_into(node.bboxes, n, order_buf.to_unsafe)
+      old_bb.to_unsafe.copy_from(node.bboxes, n)
+      old_vals.to_unsafe.copy_from(node.values, n)
+
+      redistribute_leaf(node, sibling, order_buf.to_unsafe, split_k, n, old_bb.to_unsafe, old_vals.to_unsafe)
+    else
+      h_order = Pointer(Int32).malloc(n)
+      split_k = rstar_split_order_into(node.bboxes, n, h_order)
+      h_bb = Pointer(BBox).malloc(n)
+      h_vals = Pointer(T).malloc(n)
+      h_bb.copy_from(node.bboxes, n)
+      h_vals.copy_from(node.values, n)
+
+      redistribute_leaf(node, sibling, h_order, split_k, n, h_bb, h_vals)
     end
 
-    node.recompute_bbox
-    sibling.recompute_bbox
     sibling
   end
 
-  private def split_internal(node : Node(T)) : Node(T)
-    old_bboxes = node.bboxes.dup
-    old_children = node.children.dup
-    order, split_k = rstar_split_order(old_bboxes)
-    n = old_bboxes.size
-
-    node.bboxes.clear
-    node.children.clear
-    sibling = Node(T).new(leaf: false, capacity: @max_entries + 1)
-
+  @[AlwaysInline]
+  private def redistribute_leaf(
+    node : Node(T),
+    sibling : Node(T),
+    order : Pointer(Int32),
+    split_k : Int32,
+    n : Int32,
+    old_bb : Pointer(BBox),
+    old_vals : Pointer(T),
+  ) : Nil
+    nbb = node.bboxes; nvals = node.values
+    b_min_x = Float64::INFINITY; b_min_y = Float64::INFINITY
+    b_max_x = -Float64::INFINITY; b_max_y = -Float64::INFINITY
     i = 0
     while i < split_k
-      idx = order.unsafe_fetch(i)
-      node.bboxes << old_bboxes.unsafe_fetch(idx)
-      node.children << old_children.unsafe_fetch(idx)
+      idx = order[i]
+      bb = old_bb[idx]
+      nbb[i] = bb
+      nvals[i] = old_vals[idx]
+      b_min_x = bb.min_x if bb.min_x < b_min_x
+      b_min_y = bb.min_y if bb.min_y < b_min_y
+      b_max_x = bb.max_x if bb.max_x > b_max_x
+      b_max_y = bb.max_y if bb.max_y > b_max_y
       i += 1
     end
+    (nvals + split_k).clear(n - split_k)
+    node.count = split_k
+    node.bbox = BBox.new(b_min_x, b_min_y, b_max_x, b_max_y)
+
+    sbb = sibling.bboxes; svals = sibling.values
+    b_min_x = Float64::INFINITY; b_min_y = Float64::INFINITY
+    b_max_x = -Float64::INFINITY; b_max_y = -Float64::INFINITY
+    j = 0
     while i < n
-      idx = order.unsafe_fetch(i)
-      sibling.bboxes << old_bboxes.unsafe_fetch(idx)
-      sibling.children << old_children.unsafe_fetch(idx)
+      idx = order[i]
+      bb = old_bb[idx]
+      sbb[j] = bb
+      svals[j] = old_vals[idx]
+      b_min_x = bb.min_x if bb.min_x < b_min_x
+      b_min_y = bb.min_y if bb.min_y < b_min_y
+      b_max_x = bb.max_x if bb.max_x > b_max_x
+      b_max_y = bb.max_y if bb.max_y > b_max_y
       i += 1
+      j += 1
+    end
+    sibling.count = j
+    sibling.bbox = BBox.new(b_min_x, b_min_y, b_max_x, b_max_y)
+  end
+
+  private def split_internal(node : Node(T)) : Node(T)
+    n = node.count
+    sibling = Node(T).new(leaf: false, capacity: @max_entries + 1)
+
+    if n <= 36
+      order_buf = uninitialized StaticArray(Int32, 36)
+      old_bb = uninitialized StaticArray(BBox, 36)
+      old_ch = uninitialized StaticArray(Node(T), 36)
+
+      split_k = rstar_split_order_into(node.bboxes, n, order_buf.to_unsafe)
+      old_bb.to_unsafe.copy_from(node.bboxes, n)
+      old_ch.to_unsafe.copy_from(node.children, n)
+
+      redistribute_internal(node, sibling, order_buf.to_unsafe, split_k, n, old_bb.to_unsafe, old_ch.to_unsafe)
+    else
+      h_order = Pointer(Int32).malloc(n)
+      split_k = rstar_split_order_into(node.bboxes, n, h_order)
+      h_bb = Pointer(BBox).malloc(n)
+      h_ch = Pointer(Node(T)).malloc(n)
+      h_bb.copy_from(node.bboxes, n)
+      h_ch.copy_from(node.children, n)
+
+      redistribute_internal(node, sibling, h_order, split_k, n, h_bb, h_ch)
     end
 
-    node.recompute_bbox
-    sibling.recompute_bbox
     sibling
+  end
+
+  @[AlwaysInline]
+  private def redistribute_internal(
+    node : Node(T),
+    sibling : Node(T),
+    order : Pointer(Int32),
+    split_k : Int32,
+    n : Int32,
+    old_bb : Pointer(BBox),
+    old_ch : Pointer(Node(T)),
+  ) : Nil
+    nbb = node.bboxes; nch = node.children
+    b_min_x = Float64::INFINITY; b_min_y = Float64::INFINITY
+    b_max_x = -Float64::INFINITY; b_max_y = -Float64::INFINITY
+    i = 0
+    while i < split_k
+      idx = order[i]
+      bb = old_bb[idx]
+      nbb[i] = bb
+      nch[i] = old_ch[idx]
+      b_min_x = bb.min_x if bb.min_x < b_min_x
+      b_min_y = bb.min_y if bb.min_y < b_min_y
+      b_max_x = bb.max_x if bb.max_x > b_max_x
+      b_max_y = bb.max_y if bb.max_y > b_max_y
+      i += 1
+    end
+    (nch + split_k).clear(n - split_k)
+    node.count = split_k
+    node.bbox = BBox.new(b_min_x, b_min_y, b_max_x, b_max_y)
+
+    sbb = sibling.bboxes; sch = sibling.children
+    b_min_x = Float64::INFINITY; b_min_y = Float64::INFINITY
+    b_max_x = -Float64::INFINITY; b_max_y = -Float64::INFINITY
+    j = 0
+    while i < n
+      idx = order[i]
+      bb = old_bb[idx]
+      sbb[j] = bb
+      sch[j] = old_ch[idx]
+      b_min_x = bb.min_x if bb.min_x < b_min_x
+      b_min_y = bb.min_y if bb.min_y < b_min_y
+      b_max_x = bb.max_x if bb.max_x > b_max_x
+      b_max_y = bb.max_y if bb.max_y > b_max_y
+      i += 1
+      j += 1
+    end
+    sibling.count = j
+    sibling.bbox = BBox.new(b_min_x, b_min_y, b_max_x, b_max_y)
   end
 end

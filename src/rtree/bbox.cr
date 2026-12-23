@@ -77,13 +77,37 @@ class RTree(T)
     @[AlwaysInline]
     def min_dist_sq(x : Float64, y : Float64) : Float64
       return Float64::INFINITY if empty?
+      min_dist_sq_unchecked(x, y)
+    end
+
+    @[AlwaysInline]
+    protected def min_dist_sq_unchecked(x : Float64, y : Float64) : Float64
       dx1 = @min_x - x
       dx2 = x - @max_x
-      dx = dx1 > 0.0 ? dx1 : (dx2 > 0.0 ? dx2 : 0.0)
+      dx = 0.0
+      dx = dx1 if dx1 > 0.0
+      dx = dx2 if dx2 > 0.0
       dy1 = @min_y - y
       dy2 = y - @max_y
-      dy = dy1 > 0.0 ? dy1 : (dy2 > 0.0 ? dy2 : 0.0)
+      dy = 0.0
+      dy = dy1 if dy1 > 0.0
+      dy = dy2 if dy2 > 0.0
       dx * dx + dy * dy
+    end
+
+    @[AlwaysInline]
+    protected def expand_unchecked(other : BBox) : BBox
+      BBox.new(
+        @min_x < other.min_x ? @min_x : other.min_x,
+        @min_y < other.min_y ? @min_y : other.min_y,
+        @max_x > other.max_x ? @max_x : other.max_x,
+        @max_y > other.max_y ? @max_y : other.max_y
+      )
+    end
+
+    @[AlwaysInline]
+    protected def area_unchecked : Float64
+      (@max_x - @min_x) * (@max_y - @min_y)
     end
 
     @[AlwaysInline]
