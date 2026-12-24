@@ -1,13 +1,6 @@
 require "math"
 require "./bbox"
 
-# Pure-Crystal generic 2D R*-Tree spatial index with cache-local contiguous
-# bounding-box storage, Sort-Tile-Recursive (STR) bulk loading, CondenseTree
-# deletion, and branch-and-bound k-nearest-neighbor search.
-#
-# Read-only operations (`query`, `query_point`, `nearest`, `each`, `bounds`,
-# `size`, `empty?`) perform no mutations on the tree and are safe to invoke
-# concurrently from multiple fibers/threads under `-Dexecution_context`.
 class RTree(T)
   # Internal tree node storing contiguous BBox entries directly via raw pointers
   # (eliminating Array wrapper objects and unused child/value buffers).
@@ -246,8 +239,14 @@ class RTree(T)
     end
   end
 
+  # Returns the total number of entries stored in this tree.
   getter size : Int32
+
+  # Returns the maximum number of entries allowed per node before splitting.
   getter max_entries : Int32
+
+  # Returns the minimum number of entries maintained per non-root node
+  # (`Math.max(2, (max_entries * 2) // 5)`).
   getter min_entries : Int32
 
   @root : Node(T)
@@ -255,6 +254,19 @@ class RTree(T)
   @bulk_val_slab : Pointer(T)
   @bulk_child_slab : Pointer(Node(T))
 
+  # Creates an empty `RTree(T)` with the given node fanout `max_entries`
+  # (default `16`).
+  #
+  # Raises `ArgumentError` if `max_entries < 4`.
+  #
+  # ```
+  # require "rtree"
+  #
+  # tree = RTree(String).new(max_entries: 16)
+  # tree.empty?      # => true
+  # tree.max_entries # => 16
+  # tree.min_entries # => 6
+  # ```
   def initialize(@max_entries : Int32 = 16)
     raise ArgumentError.new("RTree max_entries must be >= 4, got #{@max_entries}") if @max_entries < 4
     @min_entries = Math.max(2, (@max_entries * 2) // 5)
@@ -265,14 +277,41 @@ class RTree(T)
     @root = Node(T).new(leaf: true, capacity: @max_entries + 1)
   end
 
+  # Returns `true` if this tree contains no entries.
+  #
+  # ```
+  # tree = RTree(Int32).new
+  # tree.empty? # => true
+  # tree.insert(RTree::BBox.from_point(0.0, 0.0), 1)
+  # tree.empty? # => false
+  # ```
   def empty? : Bool
     @size == 0
   end
 
+  # Returns the minimum bounding box enclosing all entries in this tree, or
+  # `RTree::BBox.empty` if the tree is empty.
+  #
+  # ```
+  # tree = RTree(Int32).new
+  # tree.bounds.empty? # => true
+  #
+  # tree.insert(RTree::BBox.new(0.0, 0.0, 2.0, 3.0), 1)
+  # tree.insert(RTree::BBox.new(4.0, 1.0, 6.0, 5.0), 2)
+  # tree.bounds # => RTree::BBox(@min_x=0.0, @min_y=0.0, @max_x=6.0, @max_y=5.0)
+  # ```
   def bounds : BBox
     @size == 0 ? BBox.empty : @root.bbox
   end
 
+  # Removes all entries from this tree and resets it to an empty state.
+  #
+  # ```
+  # tree = RTree(Int32).new
+  # tree.insert(RTree::BBox.from_point(1.0, 2.0), 42)
+  # tree.clear
+  # tree.empty? # => true
+  # ```
   def clear : Nil
     @size = 0
     @bulk_bbox_slab = Pointer(BBox).null
@@ -281,6 +320,18 @@ class RTree(T)
     @root = Node(T).new(leaf: true, capacity: @max_entries + 1)
   end
 
+  # Iterates over every `{bbox, value}` entry stored in this tree in tree
+  # traversal order.
+  #
+  # ```
+  # tree = RTree(String).new
+  # tree.insert(RTree::BBox.from_point(1.0, 2.0), "a")
+  # tree.insert(RTree::BBox.from_point(3.0, 4.0), "b")
+  #
+  # values = [] of String
+  # tree.each { |_bbox, value| values << value }
+  # values.sort # => ["a", "b"]
+  # ```
   def each(&block : BBox, T ->) : Nil
     return if @size == 0
     each_node(@root, &block)
@@ -306,6 +357,7 @@ class RTree(T)
     end
   end
 
+  # :nodoc:
   protected def self.validate_bbox!(bbox : BBox) : Nil
     if bbox.min_x.nan? || bbox.min_y.nan? || bbox.max_x.nan? || bbox.max_y.nan? ||
        bbox.min_x > bbox.max_x || bbox.min_y > bbox.max_y
@@ -386,9 +438,24 @@ class RTree(T)
     end
   end
 
-  # Sort-Tile-Recursive (STR) bulk loader constructing a tightly packed,
-  # minimal-overlap R-Tree from `entries` in O(N log N) time using multi-way
-  # Floyd-Rivest selection on compact 16-byte sort keys.
+  # Constructs a tightly packed, minimal-overlap `RTree(T)` from `entries` in
+  # O(N log N) time using the Sort-Tile-Recursive (STR) bulk-loading algorithm
+  # with multi-way Floyd-Rivest selection and contiguous slab allocation.
+  #
+  # Raises `ArgumentError` if `max_entries < 4` or if any entry has an empty
+  # bounding box or `NaN` coordinates.
+  #
+  # ```
+  # require "rtree"
+  #
+  # entries = [
+  #   {RTree::BBox.new(0.0, 0.0, 1.0, 1.0), "a"},
+  #   {RTree::BBox.new(2.0, 2.0, 3.0, 3.0), "b"},
+  # ]
+  # tree = RTree(String).bulk_load(entries, max_entries: 16)
+  # tree.size                  # => 2
+  # tree.query_point(0.5, 0.5) # => ["a"]
+  # ```
   def self.bulk_load(entries : Array({BBox, T}), max_entries : Int32 = 16) : RTree(T)
     tree = new(max_entries: max_entries)
     return tree if entries.empty?
@@ -572,6 +639,7 @@ class RTree(T)
     tree
   end
 
+  # :nodoc:
   protected def set_bulk_root(
     root : Node(T),
     count : Int32,
@@ -586,7 +654,17 @@ class RTree(T)
     @bulk_child_slab = child_slab
   end
 
-  # Inserts `value` indexed by `bbox`.
+  # Dynamically inserts `value` indexed by `bbox` using R\*-Tree overlap-
+  # enlargement child selection and topological minimum-margin axis splits.
+  #
+  # Duplicate `{bbox, value}` pairs are allowed and stored independently.
+  # Raises `ArgumentError` if `bbox` is empty or contains `NaN` coordinates.
+  #
+  # ```
+  # tree = RTree(String).new
+  # tree.insert(RTree::BBox.new(0.0, 0.0, 10.0, 10.0), "park")
+  # tree.size # => 1
+  # ```
   def insert(bbox : BBox, value : T) : Nil
     self.class.validate_bbox!(bbox)
     split_node = insert_recursive(@root, bbox, value)
@@ -600,9 +678,21 @@ class RTree(T)
     end
   end
 
-  # Deletes one entry matching `bbox` and `value`. Returns `true` if found
-  # and removed, `false` otherwise. Maintains R-Tree balance via CondenseTree
-  # orphan reinsertion.
+  # Removes one entry matching both `bbox` and `value`.
+  #
+  # Returns `true` if a matching entry was found and removed, or `false`
+  # otherwise. Underflowing nodes are condensed and their remaining leaf
+  # entries are reinserted via the CondenseTree algorithm to preserve tree
+  # balance.
+  #
+  # ```
+  # tree = RTree(String).new
+  # box = RTree::BBox.from_point(5.0, 5.0)
+  # tree.insert(box, "fountain")
+  #
+  # tree.delete(box, "fountain") # => true
+  # tree.delete(box, "fountain") # => false
+  # ```
   def delete(bbox : BBox, value : T) : Bool
     return false if @size == 0 || !@root.bbox.intersects?(bbox)
     orphans = [] of {BBox, T}
@@ -695,7 +785,19 @@ class RTree(T)
     end
   end
 
-  # Returns all values whose bounding boxes intersect `bbox`.
+  # Returns all values whose bounding boxes intersect or touch `bbox`.
+  #
+  # Returns an empty array if the tree is empty or `bbox` is empty (including
+  # boxes with `NaN` coordinates). Safe to call concurrently from multiple
+  # fibers/threads while no writes are occurring.
+  #
+  # ```
+  # tree = RTree(String).new
+  # tree.insert(RTree::BBox.new(0.0, 0.0, 10.0, 10.0), "park")
+  # tree.insert(RTree::BBox.new(20.0, 20.0, 30.0, 30.0), "museum")
+  #
+  # tree.query(RTree::BBox.new(5.0, 5.0, 15.0, 15.0)) # => ["park"]
+  # ```
   def query(bbox : BBox) : Array(T)
     return [] of T if @size == 0 || bbox.empty?
     q_min_x = bbox.min_x
@@ -708,7 +810,20 @@ class RTree(T)
     query_iterative(q_min_x, q_min_y, q_max_x, q_max_y)
   end
 
-  # Returns all values whose bounding boxes contain point `(x, y)`.
+  # Returns all values whose bounding boxes contain the point `(x, y)`
+  # (including boundary edges and corners).
+  #
+  # Returns an empty array if the tree is empty or if `x` or `y` is `NaN`.
+  # Safe to call concurrently from multiple fibers/threads while no writes are
+  # occurring.
+  #
+  # ```
+  # tree = RTree(String).new
+  # tree.insert(RTree::BBox.new(0.0, 0.0, 10.0, 10.0), "park")
+  # tree.insert(RTree::BBox.from_point(5.0, 5.0), "fountain")
+  #
+  # tree.query_point(5.0, 5.0).sort # => ["fountain", "park"]
+  # ```
   def query_point(x : Float64, y : Float64) : Array(T)
     return [] of T if @size == 0 || x.nan? || y.nan?
     rb = @root.bbox
@@ -969,6 +1084,19 @@ class RTree(T)
 
   # Returns up to `k` nearest `{value, distance}` pairs ordered by ascending
   # Euclidean distance from `(x, y)` to each entry's bounding box.
+  #
+  # Entries whose bounding box contains `(x, y)` have distance `0.0`. Returns
+  # an empty array if `k <= 0`, the tree is empty, or `x`/`y` is `NaN`. Uses an
+  # inline stack-allocated max-heap for `k <= 32` and is safe to call
+  # concurrently from multiple fibers/threads while no writes are occurring.
+  #
+  # ```
+  # tree = RTree(String).new
+  # tree.insert(RTree::BBox.new(0.0, 0.0, 10.0, 10.0), "park")
+  # tree.insert(RTree::BBox.new(20.0, 20.0, 30.0, 30.0), "museum")
+  #
+  # tree.nearest(22.0, 22.0, 1) # => [{"museum", 0.0}]
+  # ```
   def nearest(x : Float64, y : Float64, k : Int32) : Array({T, Float64})
     return [] of {T, Float64} if k <= 0 || @size == 0 || x.nan? || y.nan?
     cap = k < @size ? k : @size

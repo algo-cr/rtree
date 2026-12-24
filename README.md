@@ -6,10 +6,10 @@ Zero-dependency pure-Crystal generic 2D **R\*-Tree** spatial index with cache-lo
 
 - **Zero third-party dependencies** — uses only Crystal stdlib (`math`).
 - **Generic payload `RTree(T)`** — index any value type with `RTree::BBox` 2D axis-aligned bounding boxes.
-- **STR bulk loading (`RTree.bulk_load`)** — packs tightly tiled, minimal-overlap trees in $O(N \log N)$ time.
+- **STR bulk loading (`RTree.bulk_load`)** — packs tightly tiled, minimal-overlap trees in O(N log N) time.
 - **Dynamic R\*-Tree insertions (`#insert`)** — overlap-enlargement child selection and topological minimum-margin axis splits.
 - **Balanced deletions (`#delete`)** — CondenseTree underflow detection with orphan leaf reinsertion and root collapse.
-- **Fast spatial queries** — cache-local window intersection (`#query`), point containment (`#query_point`), and branch-and-bound k-NN (`#nearest`) with an inline stack-allocated max-heap for $k \le 32$.
+- **Fast spatial queries** — cache-local window intersection (`#query`), point containment (`#query_point`), and branch-and-bound k-NN (`#nearest`) with an inline stack-allocated max-heap for `k <= 32`.
 - **Lock-free concurrent reads** — read-only operations (`query`, `query_point`, `nearest`, `each`, `bounds`, `size`, `empty?`) perform no mutations and are safe to invoke concurrently across fibers and parallel OS threads under `-Dexecution_context`.
 
 ## Installation
@@ -20,6 +20,7 @@ Add the dependency to your `shard.yml`:
 dependencies:
   rtree:
     github: algo-cr/rtree
+    branch: main
 ```
 
 Run `shards install`.
@@ -36,16 +37,21 @@ tree.insert(RTree::BBox.from_point(5.0, 5.0), "fountain")
 tree.insert(RTree::BBox.new(20.0, 20.0, 30.0, 30.0), "museum")
 
 # Window intersection query
-hits = tree.query(RTree::BBox.new(4.0, 4.0, 12.0, 12.0)) # => ["park", "fountain"]
+hits = tree.query(RTree::BBox.new(4.0, 4.0, 12.0, 12.0))
+hits.sort # => ["fountain", "park"]
 
 # Point containment query
-at_point = tree.query_point(5.0, 5.0) # => ["park", "fountain"]
+at_point = tree.query_point(5.0, 5.0)
+at_point.sort # => ["fountain", "park"]
 
 # k-Nearest neighbors: Array({T, Float64}) ordered by ascending Euclidean distance
-nearest = tree.nearest(22.0, 22.0, 2) # => [{"museum", 0.0}, {"park", 16.97...}]
+nearest = tree.nearest(22.0, 22.0, 2)
+nearest[0] # => {"museum", 0.0}
+nearest[1] # => {"park", 16.97056274847714}
 
 # Delete with CondenseTree rebalancing
 tree.delete(RTree::BBox.from_point(5.0, 5.0), "fountain") # => true
+tree.size                                                 # => 2
 
 # STR bulk loading for static or initial datasets
 entries = [
@@ -53,6 +59,7 @@ entries = [
   {RTree::BBox.new(2.0, 2.0, 3.0, 3.0), 2},
 ]
 bulk = RTree(Int32).bulk_load(entries, max_entries: 16)
+bulk.bounds # => RTree::BBox(@min_x=0.0, @min_y=0.0, @max_x=3.0, @max_y=3.0)
 ```
 
 ## API Overview
@@ -71,7 +78,7 @@ bulk = RTree(Int32).bulk_load(entries, max_entries: 16)
 | `#query_point(x, y)` | Return all values whose bounding boxes contain `(x, y)`. |
 | `#nearest(x, y, k)` | Return up to `k` nearest `{value, distance}` pairs. |
 | `#each { \|bbox, value\| ... }` | Iterate all indexed entries. |
-| `#bounds` / `#size` / `#empty?` / `#clear` | Tree metadata and reset. |
+| `#bounds` / `#size` / `#empty?` / `#max_entries` / `#min_entries` / `#clear` | Tree metadata and reset. |
 
 ## Testing & Benchmarks
 
