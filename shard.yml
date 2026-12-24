@@ -1,6 +1,5 @@
 name: rtree
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -9,6 +8,10 @@ description: |
   cache-local contiguous bounding-box storage, Sort-Tile-Recursive (STR)
   bulk loading, CondenseTree deletion, branch-and-bound k-NN search,
   and lock-free concurrent read queries.
+
+homepage: https://github.com/algo-cr/rtree
+repository: https://github.com/algo-cr/rtree
+documentation: https://algo-cr.github.io/rtree
 
 crystal: '>= 1.22.0'
 license: MIT
