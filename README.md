@@ -20,7 +20,7 @@ Add the dependency to your `shard.yml`:
 dependencies:
   rtree:
     github: algo-cr/rtree
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Run `shards install`.
